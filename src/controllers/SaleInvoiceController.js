@@ -4,6 +4,7 @@ const logger = require('../config/logger');
 const { jsPDF } = require('jspdf');
 require('jspdf-autotable'); 
 const { generarXMLFactura } = require('../utils/facturacionElectronica');
+const { parsePagination, paginatedResponse, parseDirection } = require('../utils/pagination');
 const fs = require('fs');
 const path = require('path');
 const DEFAULT_LOGO_BASE64 = require('../assets/logoBase64');
@@ -753,25 +754,40 @@ const searchInvoicesByDateRange = async (req, res) => {
       ...(role !== 'SUPERADMIN' && tenantId && { tenantId }),
     };
 
-    const saleInvoices = await prisma.saleInvoice.findMany({
-      where,
-      include: {
-        tenant: true,
-        client: true,
-        invoiceProducts: {
-          include: {
-            product: true, 
-          },
+    const include = {
+      tenant: true,
+      client: true,
+      invoiceProducts: {
+        include: {
+          product: true,
         },
-        payment: true,
       },
-      orderBy: {
-        date: 'asc',
-      },
-    });
+      payment: true,
+    };
 
-    logger.info(`Búsqueda de facturas por fecha. Se encontraron ${saleInvoices.length} resultados`);
-    return res.status(200).json(saleInvoices);
+    // Sin `page`: todas las facturas del rango (lo usa el reporte de Excel)
+    const pagination = parsePagination(req.query);
+    if (!pagination) {
+      const saleInvoices = await prisma.saleInvoice.findMany({ where, include, orderBy: { date: 'asc' } });
+      logger.info(`Búsqueda de facturas por fecha. Se encontraron ${saleInvoices.length} resultados`);
+      return res.status(200).json(saleInvoices);
+    }
+
+    // Con `page`: una página de la tabla, ordenada en el servidor
+    const direction = parseDirection(req.query.sortDir);
+    const SORTS = {
+      date: [{ date: direction }],
+      totalPrice: [{ totalPrice: direction }],
+      client: [{ client: { firstName: direction } }, { client: { lastName: direction } }],
+      id: [{ id: direction }],
+    };
+    const orderBy = [...(SORTS[req.query.sortBy] || [{ date: 'asc' }]), { id: 'asc' }];
+
+    const [saleInvoices, total] = await Promise.all([
+      prisma.saleInvoice.findMany({ where, include, orderBy, skip: pagination.skip, take: pagination.limit }),
+      prisma.saleInvoice.count({ where }),
+    ]);
+    return res.status(200).json(paginatedResponse(saleInvoices, total, pagination));
 
   } catch (error) {
     logger.error('Error al buscar SaleInvoices por rango de fechas:', error.message);
