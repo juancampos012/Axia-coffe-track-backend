@@ -2,6 +2,7 @@ const { PrismaClient } = require("@prisma/client");
 const prisma = new PrismaClient();
 const logger = require('../config/logger');
 const { ValidationError, validateCreateClient, validateUpdateClient, serializeClient } = require('../utils/clientValidation');
+const { parsePagination, paginatedResponse, parseDirection } = require('../utils/pagination');
 
 const CLIENT_FIELDS = {
   id: true,
@@ -14,13 +15,20 @@ const CLIENT_FIELDS = {
   phone: true,
   email: true,
   birthDate: true,
-  farmName: true,
-  farmVereda: true,
-  farmTotalHectares: true,
-  farmCoffeeHectares: true,
-  coffeeTrees: true,
   createdAt: true,
 };
+
+const FARM_FIELDS = {
+  id: true,
+  name: true,
+  vereda: true,
+  totalHectares: true,
+  coffeeHectares: true,
+  coffeeTrees: true,
+};
+
+// Fincas en orden de creación para que el listado sea estable
+const FARMS_INCLUDE = { farms: { select: FARM_FIELDS, orderBy: [{ createdAt: 'asc' }, { name: 'asc' }] } };
 
 // Errores de validación o de unicidad: { message } legible para el alert del frontend
 const handleClientWriteError = (error, res) => {
@@ -34,7 +42,7 @@ const handleClientWriteError = (error, res) => {
 const createClient = async (req, res) => {
   try {
     const { tenantId } = req.body;
-    const data = validateCreateClient(req.body);
+    const { data, farms } = validateCreateClient(req.body);
     const clientCompany = await prisma.company.findUnique({ where: { id: tenantId } });
 
     if (!clientCompany) return res.status(404).json({ error: 'Empresa no encontrada', message: 'Empresa no encontrada' });
@@ -43,7 +51,9 @@ const createClient = async (req, res) => {
       data: {
         ...data,
         tenant: { connect: { id: tenantId } },
-      }
+        farms: { create: farms.map((farm) => ({ ...farm, tenantId })) },
+      },
+      include: FARMS_INCLUDE,
     });
     return res.status(201).json(serializeClient(newClient));
   } catch (error) {
@@ -53,15 +63,68 @@ const createClient = async (req, res) => {
   }
 };
 
+// Campos por los que se puede ordenar el listado paginado
+const CLIENT_SORT_FIELDS = ['identification', 'firstName', 'middleName', 'lastName', 'secondLastName', 'phone', 'createdAt'];
+const CLIENT_NULLABLE_SORT_FIELDS = ['middleName', 'secondLastName', 'phone'];
+
+// Cada palabra de la búsqueda debe aparecer en algún campo del cliente o de sus fincas
+const buildClientSearch = (search) => {
+  const terms = String(search || '').trim().split(/\s+/).filter(Boolean).slice(0, 6);
+  return terms.map((term) => {
+    const contains = { contains: term, mode: 'insensitive' };
+    return {
+      OR: [
+        { identification: contains },
+        { firstName: contains },
+        { middleName: contains },
+        { lastName: contains },
+        { secondLastName: contains },
+        { phone: contains },
+        { farms: { some: { OR: [{ name: contains }, { vereda: contains }] } } },
+      ],
+    };
+  });
+};
+
+// GET /clients                      -> lista completa (selects, formularios, etc.)
+// GET /clients?page=1&limit=10&search=...&sortBy=lastName&sortDir=asc -> { data, total, page, totalPages }
 const getClients = async (req, res) => {
   try {
     const tenantId = req.user.tenantId;
     const where = req.user.role === 'SUPERADMIN' ? {} : { tenantId };
-    const clients = await prisma.client.findMany({
-      where,
-      select: CLIENT_FIELDS,
-    });
-    return res.status(200).json(clients.map(serializeClient));
+    const pagination = parsePagination(req.query);
+
+    if (!pagination) {
+      const clients = await prisma.client.findMany({
+        where,
+        select: { ...CLIENT_FIELDS, ...FARMS_INCLUDE },
+        orderBy: [{ firstName: 'asc' }, { lastName: 'asc' }],
+      });
+      return res.status(200).json(clients.map(serializeClient));
+    }
+
+    const searchFilters = buildClientSearch(req.query.search);
+    if (searchFilters.length) where.AND = searchFilters;
+
+    const sortBy = CLIENT_SORT_FIELDS.includes(req.query.sortBy) ? req.query.sortBy : null;
+    const direction = parseDirection(req.query.sortDir);
+    // `nulls` solo se permite en campos opcionales
+    const sortValue = CLIENT_NULLABLE_SORT_FIELDS.includes(sortBy) ? { sort: direction, nulls: 'last' } : direction;
+    const orderBy = sortBy
+      ? [{ [sortBy]: sortValue }, { id: 'asc' }]
+      : [{ firstName: 'asc' }, { lastName: 'asc' }, { id: 'asc' }];
+
+    const [clients, total] = await Promise.all([
+      prisma.client.findMany({
+        where,
+        select: { ...CLIENT_FIELDS, ...FARMS_INCLUDE },
+        orderBy,
+        skip: pagination.skip,
+        take: pagination.limit,
+      }),
+      prisma.client.count({ where }),
+    ]);
+    return res.status(200).json(paginatedResponse(clients.map(serializeClient), total, pagination));
   } catch (error) {
     return res.status(500).json({ error: 'Error al obtener clientes' });
   }
@@ -73,7 +136,7 @@ const getClientById = async (req, res) => {
     const where = req.user.role === 'SUPERADMIN' ? { id } : { id, tenantId: req.user.tenantId };
     const client = await prisma.client.findUnique({
       where,
-      include: { tenant: true, invoices: true, announcements: true },
+      include: { tenant: true, invoices: true, announcements: true, ...FARMS_INCLUDE },
     });
     if (!client) return res.status(404).json({ error: 'No encontrado' });
     return res.status(200).json(serializeClient(client));
@@ -88,16 +151,22 @@ const updateClient = async (req, res) => {
 
     const existingClient = await prisma.client.findUnique({
       where: { id },
-      select: { tenantId: true, farmTotalHectares: true, farmCoffeeHectares: true },
+      select: { tenantId: true },
     });
     if (!existingClient || (req.user.role !== 'SUPERADMIN' && existingClient.tenantId !== req.user.tenantId)) {
       return res.status(403).json({ error: 'No autorizado' });
     }
 
-    const data = validateUpdateClient(req.body, existingClient);
-    const updatedClient = await prisma.client.update({
-      where: { id },
-      data,
+    const { data, farms } = validateUpdateClient(req.body);
+    const updatedClient = await prisma.$transaction(async (tx) => {
+      if (farms !== undefined) {
+        // Las fincas no tienen relaciones propias: se reemplaza el conjunto completo
+        await tx.farm.deleteMany({ where: { clientId: id } });
+        await tx.farm.createMany({
+          data: farms.map((farm) => ({ ...farm, clientId: id, tenantId: existingClient.tenantId })),
+        });
+      }
+      return tx.client.update({ where: { id }, data, include: FARMS_INCLUDE });
     });
     return res.status(200).json(serializeClient(updatedClient));
   } catch (error) {
@@ -188,7 +257,8 @@ const searchClientsByName = async (req, res) => {
           include: {
             product: true // <--- ¡ESTA ES LA LÍNEA MÁGICA QUE FALTA!
           }
-        }
+        },
+        ...FARMS_INCLUDE,
       }
     });
     return res.status(200).json(clients.map(serializeClient));

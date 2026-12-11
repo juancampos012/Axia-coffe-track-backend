@@ -89,6 +89,7 @@ model Company {
   supplierAccountPayments  SupplierAccountPayment[]
   expenses                 Expense[]
   deliveries               Delivery[]
+  farms                    Farm[]
 }
 
 //////////////////////////////////////////////////////
@@ -108,13 +109,8 @@ model Client {
   phone            String?
   email            String?
 
-  // Nullable: los clientes creados antes de este cambio no tienen estos datos
-  birthDate          DateTime? @db.Date
-  farmName           String?   @db.VarChar(80)
-  farmVereda         String?   @db.VarChar(80)
-  farmTotalHectares  Decimal?  @db.Decimal(10, 2)
-  farmCoffeeHectares Decimal?  @db.Decimal(10, 2)
-  coffeeTrees        Int?
+  // Nullable: los clientes creados antes de este cambio no tienen este dato
+  birthDate        DateTime? @db.Date
 
   createdAt        DateTime  @default(now())
   updatedAt        DateTime  @updatedAt
@@ -124,10 +120,37 @@ model Client {
   loans            Loan[]
   announcements    Announcement[]
   clientAccounts   ClientAccount[]
+  farms            Farm[]
 
   @@index([tenantId])
   @@index([identification])
   @@unique([tenantId, identification])
+}
+
+//////////////////////////////////////////////////////
+// FARMS / FINCAS (un cliente puede tener varias)
+//////////////////////////////////////////////////////
+
+model Farm {
+  id             String    @id @default(uuid())
+  tenantId       String
+  clientId       String
+
+  // Nullable: datos importados pueden venir incompletos; los formularios los exigen
+  name           String?   @db.VarChar(80)
+  vereda         String?   @db.VarChar(80)
+  totalHectares  Decimal?  @db.Decimal(10, 2)
+  coffeeHectares Decimal?  @db.Decimal(10, 2)
+  coffeeTrees    Int?
+
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
+
+  tenant         Company   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  client         Client    @relation(fields: [clientId], references: [id], onDelete: Cascade)
+
+  @@index([tenantId])
+  @@index([clientId])
 }
 
 //////////////////////////////////////////////////////

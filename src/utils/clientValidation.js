@@ -90,7 +90,47 @@ const checkCoffeeHectares = (coffee, total) => {
   }
 };
 
-// POST /clients: los campos de finca y la fecha de nacimiento son obligatorios; el correo no
+// Una finca: todos los campos obligatorios
+const parseFarm = (farm, index) => {
+  if (!farm || typeof farm !== 'object') fail(`La finca ${index + 1} no es válida.`);
+  const prefix = (label) => `${label} (finca ${index + 1})`;
+  const data = {
+    name: parseRequiredText(farm.name, prefix('El nombre de la finca'), 80),
+    vereda: parseRequiredText(farm.vereda, prefix('La vereda de la finca'), 80),
+    totalHectares: parsePositiveDecimal(farm.totalHectares, prefix('Las hectáreas totales')),
+    coffeeHectares: parsePositiveDecimal(farm.coffeeHectares, prefix('Las hectáreas en café')),
+    coffeeTrees: parsePositiveInt(farm.coffeeTrees, prefix('El número de árboles de café')),
+  };
+  checkCoffeeHectares(data.coffeeHectares, data.totalHectares);
+  return data;
+};
+
+// Acepta `farms: [...]` o, por compatibilidad, los campos planos antiguos (farmName, farmVereda...)
+const LEGACY_FARM_KEYS = ['farmName', 'farmVereda', 'farmTotalHectares', 'farmCoffeeHectares', 'coffeeTrees'];
+
+const readFarms = (body) => {
+  if (body.farms !== undefined) return body.farms;
+  if (LEGACY_FARM_KEYS.some((key) => body[key] !== undefined)) {
+    return [{
+      name: body.farmName,
+      vereda: body.farmVereda,
+      totalHectares: body.farmTotalHectares,
+      coffeeHectares: body.farmCoffeeHectares,
+      coffeeTrees: body.coffeeTrees,
+    }];
+  }
+  return undefined;
+};
+
+// Las fincas son opcionales: un cliente puede no tener ninguna ([]).
+const parseFarms = (farms) => {
+  if (!Array.isArray(farms)) fail('Las fincas deben enviarse como una lista.');
+  if (farms.length > 50) fail('Un cliente no puede tener más de 50 fincas.');
+  return farms.map(parseFarm);
+};
+
+// POST /clients: fecha de nacimiento obligatoria; fincas y correo no.
+// Devuelve { data, farms } para crear el cliente y sus fincas.
 const validateCreateClient = (body = {}) => {
   const data = {
     identification: parseRequiredText(body.identification, 'La identificación'),
@@ -101,19 +141,15 @@ const validateCreateClient = (body = {}) => {
     phone: parsePhone(body.phone),
     email: parseEmail(body.email),
     birthDate: parseBirthDate(body.birthDate),
-    farmName: parseRequiredText(body.farmName, 'El nombre de la finca', 80),
-    farmVereda: parseRequiredText(body.farmVereda, 'La vereda de la finca', 80),
-    farmTotalHectares: parsePositiveDecimal(body.farmTotalHectares, 'Las hectáreas totales'),
-    farmCoffeeHectares: parsePositiveDecimal(body.farmCoffeeHectares, 'Las hectáreas en café'),
-    coffeeTrees: parsePositiveInt(body.coffeeTrees, 'El número de árboles de café'),
   };
-  checkCoffeeHectares(data.farmCoffeeHectares, data.farmTotalHectares);
-  return data;
+  const rawFarms = readFarms(body);
+  return { data, farms: rawFarms === undefined || rawFarms === null ? [] : parseFarms(rawFarms) };
 };
 
 // PATCH /clients/:id: solo se validan y actualizan los campos presentes en el body.
 // Los ausentes quedan undefined y Prisma no los toca (no se sobrescriben con null).
-const validateUpdateClient = (body = {}, existing = {}) => {
+// `farms` presente => reemplaza todas las fincas del cliente ([] las elimina); ausente => no se tocan.
+const validateUpdateClient = (body = {}) => {
   const has = (key) => body[key] !== undefined;
   const data = {
     identification: has('identification') ? parseRequiredText(body.identification, 'La identificación') : undefined,
@@ -124,30 +160,26 @@ const validateUpdateClient = (body = {}, existing = {}) => {
     phone: parsePhone(body.phone),
     email: parseEmail(body.email),
     birthDate: has('birthDate') ? parseBirthDate(body.birthDate) : undefined,
-    farmName: has('farmName') ? parseRequiredText(body.farmName, 'El nombre de la finca', 80) : undefined,
-    farmVereda: has('farmVereda') ? parseRequiredText(body.farmVereda, 'La vereda de la finca', 80) : undefined,
-    farmTotalHectares: has('farmTotalHectares') ? parsePositiveDecimal(body.farmTotalHectares, 'Las hectáreas totales') : undefined,
-    farmCoffeeHectares: has('farmCoffeeHectares') ? parsePositiveDecimal(body.farmCoffeeHectares, 'Las hectáreas en café') : undefined,
-    coffeeTrees: has('coffeeTrees') ? parsePositiveInt(body.coffeeTrees, 'El número de árboles de café') : undefined,
   };
-  // Si solo llega uno de los dos, se compara contra el valor guardado
-  checkCoffeeHectares(
-    data.farmCoffeeHectares !== undefined ? data.farmCoffeeHectares : existing.farmCoffeeHectares,
-    data.farmTotalHectares !== undefined ? data.farmTotalHectares : existing.farmTotalHectares,
-  );
-  return data;
+  const rawFarms = readFarms(body);
+  return { data, farms: rawFarms === undefined ? undefined : parseFarms(rawFarms) };
 };
 
 // Prisma devuelve DECIMAL como Decimal (se serializa como string) y DATE como Date con hora.
 // Se normalizan para que el JSON lleve number y "YYYY-MM-DD".
 const toNumberOrNull = (value) => (value === null || value === undefined ? null : Number(value));
 
+const serializeFarm = (farm) => ({
+  ...farm,
+  totalHectares: toNumberOrNull(farm.totalHectares),
+  coffeeHectares: toNumberOrNull(farm.coffeeHectares),
+});
+
 const serializeClient = (client) => {
   if (!client) return client;
   const result = { ...client };
   if ('birthDate' in client) result.birthDate = client.birthDate ? client.birthDate.toISOString().slice(0, 10) : null;
-  if ('farmTotalHectares' in client) result.farmTotalHectares = toNumberOrNull(client.farmTotalHectares);
-  if ('farmCoffeeHectares' in client) result.farmCoffeeHectares = toNumberOrNull(client.farmCoffeeHectares);
+  if (Array.isArray(client.farms)) result.farms = client.farms.map(serializeFarm);
   return result;
 };
 
